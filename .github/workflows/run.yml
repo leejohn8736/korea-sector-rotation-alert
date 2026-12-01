@@ -1,4 +1,4 @@
-name: 테마 섹터 예상
+name: 테마 섹터 보고서
 on:
   workflow_dispatch:
   repository_dispatch:
