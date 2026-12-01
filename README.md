@@ -1,4 +1,6 @@
-# Korea Sector Rotation Alert ( 작동 안 됨) = 부재중
+# Korea Sector Rotation Alert ( 작동 안 됨) = 부재중 
+
+## ( 2026 11 19 기준 KRX Open API 인증키 관리 1개월 후 점검 요함 ) 
 
 1	📝 AI 섹터·테마 요약	6줄
 
