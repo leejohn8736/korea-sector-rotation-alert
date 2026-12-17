@@ -1,8 +1,20 @@
 name: 테마 섹터 보고서
 on:
   workflow_dispatch:
+    inputs:
+      report:
+        description: "보낼 보고서 선택"
+        type: choice
+        default: "섹터 보고서"
+        options:
+          - "상승률 TOP10"
+          - "섹터 보고서"
+          - "둘 다"
   repository_dispatch:
-    types: [wake_up]
+    types: [wake_up, top10]
+  schedule:
+    # 평일 07:47 KST에 미리 시작해서 09:20까지 대기 (GitHub 예약 지연 대비)
+    - cron: "47 22 * * 0-4"
 
 jobs:
   run:
@@ -22,7 +34,26 @@ jobs:
       - name: Install dependencies
         run: pip install -r requirements.txt
 
+      - name: Wait until 09:20 KST
+        if: github.event_name == 'schedule'
+        run: |
+          wait=$(( $(TZ=Asia/Seoul date -d "09:20" +%s) - $(date +%s) ))
+          if [ "$wait" -gt 0 ]; then sleep "$wait"; fi
+
+      - name: Run KRX top10
+        if: >-
+          github.event_name == 'schedule' || github.event.action == 'top10' ||
+          inputs.report == '상승률 TOP10' || inputs.report == '둘 다'
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          KRX_API_KEY: ${{ secrets.KRX_API_KEY }}
+        run: python top10.py
+
       - name: Run sector rotation script
+        if: >-
+          github.event.action == 'wake_up' ||
+          inputs.report == '섹터 보고서' || inputs.report == '둘 다'
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
