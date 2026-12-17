@@ -175,6 +175,24 @@ def find_trading_days(n=2):
     return found
 
 
+# ─────────── 기준/발송 시각 ───────────
+def title_with_basis(title, ymd):
+    """제목 옆에 데이터 기준 날짜·시간(정규장 마감) 표시"""
+    return f"{title} (기준 {ymd[:4]}-{ymd[4:6]}-{ymd[6:]} 15:30)"
+
+
+def sent_line(ymd):
+    """발송 시각 + 직전 평일 데이터가 아니면 경고"""
+    now = dt.datetime.now(KST)
+    line = f"⏰ 발송 {now:%Y-%m-%d %H:%M} (KST)"
+    expected = now.date() - dt.timedelta(days=1)
+    while expected.weekday() >= 5:
+        expected -= dt.timedelta(days=1)
+    if ymd < expected.strftime("%Y%m%d"):
+        line += f"\n⚠️ {expected:%m-%d} 데이터 없음 (휴장 또는 KRX 갱신 전)"
+    return line
+
+
 # ─────────── 계산 ───────────
 THEME_COLS = ["theme", "value", "rate", "n_stocks", "leaders", "rank"]
 
@@ -546,7 +564,7 @@ def main():
         if sum(len(x) for x in sections) <= 3 * TG_LIMIT:
             break
 
-    header = f"📊 <b>예상 섹터 테마 리포트</b>\n🗓 기준일 {nice} · ⏰ {dt.datetime.now(KST):%H:%M} 발송"
+    header = f"{title_with_basis('📊 <b>예상 섹터 테마 리포트</b>', today_ymd)}\n{sent_line(today_ymd)}"
     send_telegram(sections, header)
 
     # ── 이력/데이터 저장 ──
