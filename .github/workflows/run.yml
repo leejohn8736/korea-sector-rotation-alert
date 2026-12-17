@@ -18,6 +18,11 @@ on:
     - cron: "20 0 * * *"
     - cron: "7 9 * * *"
 
+# 동시에 두 번 실행되어 push가 충돌하는 것을 방지
+concurrency:
+  group: sector-report
+  cancel-in-progress: false
+
 jobs:
   run:
     runs-on: ubuntu-latest
@@ -47,9 +52,12 @@ jobs:
         run: python top10.py
 
       - name: Run sector rotation script
+        id: sector
+        # TOP10이 실패해도 섹터 보고서는 실행
         if: >-
+          !cancelled() && (
           github.event_name == 'schedule' || github.event.action == 'wake_up' ||
-          inputs.report == '섹터 보고서' || inputs.report == '둘 다'
+          inputs.report == '섹터 보고서' || inputs.report == '둘 다')
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
@@ -58,12 +66,17 @@ jobs:
         run: python main.py KR US
 
       - name: Commit results
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        if: ${{ !cancelled() && steps.sector.outcome == 'success' }}
         run: |
           git config user.name "sector-bot"
           git config user.email "sector-bot@users.noreply.github.com"
-          git add docs/data state || true
-          git diff --cached --quiet || git commit -m "sector rotation update $(date -u +%F)"
-          git pull --rebase || true
-          git push || true
+          for path in docs/data state; do
+            if [ -e "$path" ]; then git add "$path"; fi
+          done
+          if git diff --cached --quiet; then
+            echo "변경 사항 없음"
+            exit 0
+          fi
+          git commit -m "sector rotation update $(date -u +%F)"
+          git pull --rebase --autostash
+          git push
