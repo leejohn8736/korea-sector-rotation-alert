@@ -1,4 +1,4 @@
-"""테마·대장주 + 거래대금 TOP 10 알림 (네이버 증권 비공식 API)"""
+"""테마·대장주 + 거래대금 TOP 10 알림 (네이버 증권 비공식 API + KRX 유틸리티)"""
 import datetime as dt
 import html
 import os
@@ -6,18 +6,94 @@ import re
 import sys
 import time
 
+import pandas as pd
 import requests
 
 KST = dt.timezone(dt.timedelta(hours=9))
 BASE = "https://stock.naver.com/api"
 HEADERS = {"User-Agent": "Mozilla/5.0", "Referer": "https://stock.naver.com/"}
 
-THEME_COUNT = 7           # 보낼 테마 수
-STOCK_COUNT = 3           # 테마별 대장주 수
-TOP10_COUNT = 10          # 거래대금 TOP 10 종목 수
+KRX_BASE = "https://data-dbg.krx.co.kr/svc/apis"
+KRX_ENDPOINTS = {
+    "유가증권": f"{KRX_BASE}/sto/stk_bydd_trd",
+    "코스닥": f"{KRX_BASE}/sto/ksq_bydd_trd",
+    "ETF": f"{KRX_BASE}/etp/etf_bydd_trd",
+}
+ICONS = {"유가증권": "🏢", "코스닥": "🚀", "ETF": "📦"}
+
+THEME_COUNT = 7              # 보낼 테마 수
+STOCK_COUNT = 3              # 테마별 대장주 수
+TOP10_COUNT = 10             # 거래대금 TOP 10 종목 수
 TARGET_SLOTS = {(9, 20), (18, 7)}  # 매일 09:20, 18:07 KST
 
 
+# ─────────── KRX 공통 유틸리티 (top10.py 호환용) ───────────
+def fmt_eok(v):
+    return f"{v / 10000:.1f}조" if abs(v) >= 10000 else f"{v:,.0f}억"
+
+
+def to_num(s):
+    return pd.to_numeric(s.astype(str).str.replace(",", "", regex=False), errors="coerce")
+
+
+def fetch_krx(market, ymd):
+    key = os.environ.get("KRX_API_KEY", "")
+    try:
+        r = requests.get(
+            KRX_ENDPOINTS[market],
+            headers={"AUTH_KEY": key},
+            params={"basDd": ymd},
+            timeout=30,
+        )
+        r.raise_for_status()
+        rows = r.json().get("OutBlock_1", [])
+    except Exception as e:
+        print(f"[KRX] {market} {ymd} 실패: {e}", file=sys.stderr)
+        return pd.DataFrame()
+    if not rows:
+        return pd.DataFrame()
+    df = pd.DataFrame(rows)
+    out = pd.DataFrame({
+        "market": market,
+        "code": df.get("ISU_CD"),
+        "name": df.get("ISU_NM"),
+        "close": to_num(df.get("TDD_CLSPRC")),
+        "rate": to_num(df.get("FLUC_RT")),
+        "volume": to_num(df.get("ACC_TRDVOL")),
+        "value": to_num(df.get("ACC_TRDVAL")) / 1e8,
+    })
+    return out.dropna(subset=["name", "value"])
+
+
+def find_trading_days(n=2):
+    found, d = [], dt.datetime.now(KST).date()
+    for _ in range(20):
+        if d.weekday() < 5:
+            ymd = d.strftime("%Y%m%d")
+            if not fetch_krx("유가증권", ymd).empty:
+                found.append(ymd)
+                if len(found) == n:
+                    break
+        d -= dt.timedelta(days=1)
+    return found
+
+
+def title_with_basis(title, ymd):
+    return f"{title} (기준 {ymd[:4]}-{ymd[4:6]}-{ymd[6:]} 15:30)"
+
+
+def sent_line(ymd):
+    now = dt.datetime.now(KST)
+    line = f"⏰ 발송 {now:%Y-%m-%d %H:%M} (KST)"
+    expected = now.date() - dt.timedelta(days=1)
+    while expected.weekday() >= 5:
+        expected -= dt.timedelta(days=1)
+    if ymd < expected.strftime("%Y%m%d"):
+        line += f"\n⚠️ {expected:%m-%d} 데이터 없음 (휴장 또는 KRX 갱신 전)"
+    return line
+
+
+# ─────────── 네이버 증권 조회 ───────────
 def get_items(path, params):
     for attempt in range(3):
         try:
@@ -168,6 +244,7 @@ def fetch_top10():
     return candidates[:TOP10_COUNT]
 
 
+# ─────────── 메시지 조립 및 발송 ───────────
 def build_message(themes, top10, now):
     slot_label = "오전 정규장" if now.hour < 12 else "장 마감 후"
     lines = [
