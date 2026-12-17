@@ -8,12 +8,30 @@ import requests
 
 from main import find_trading_days, fetch_krx, title_with_basis, sent_line
 
+# 네이버 증권 주소 ({code} 자리에 6자리 종목코드가 들어갑니다)
+NAVER = "https://stock.naver.com/domestic/stock/{code}"
+NEWS_URL = NAVER + "/news"      # 종목명, 뉴스
+CHART_URL = NAVER + "/total"    # 차트·종합
+NOTICE_URL = ""                 # 공시 탭 주소를 넣으면 '공시' 링크가 생깁니다
 
-def stock_link(code, name):
-    code = str(code)
-    if len(code) == 12:          # ISIN(KR7...)이면 6자리 단축코드만 추출
-        code = code[3:9]
-    return f'<a href="https://finance.naver.com/item/main.naver?code={code}">{html.escape(name)}</a>'
+
+def short_code(code):
+    code = str(code).strip()
+    # ISIN(KR7...) 12자리면 6자리 단축코드만 추출
+    return code[3:9] if len(code) == 12 else code.zfill(6)
+
+
+def link(url, code, label):
+    return f'<a href="{url.format(code=code)}">{html.escape(label)}</a>'
+
+
+def stock_line(i, r):
+    code = short_code(r.code)
+    links = [link(NEWS_URL, code, "뉴스"), link(CHART_URL, code, "차트")]
+    if NOTICE_URL:
+        links.append(link(NOTICE_URL, code, "공시"))
+    return (f"{i}) {link(NEWS_URL, code, r.name)} ({r.rate:.2f}% / {r.value:,.0f}억)\n"
+            f"     └ {' | '.join(links)}")
 
 
 def send(text):
@@ -35,8 +53,7 @@ def build_message(df, ymd):
     top = (df[(df["volume"] > 0) & (df["rate"] <= 30.5)]
            .sort_values(["rate", "value"], ascending=False)
            .head(10))
-    lines = [f"{i}) {stock_link(r.code, r.name)} ({r.rate:.2f}% / {r.value:,.0f}억)"
-             for i, r in enumerate(top.itertuples(), 1)]
+    lines = [stock_line(i, r) for i, r in enumerate(top.itertuples(), 1)]
     return (title_with_basis("🚀 [KRX 상승률 TOP10]", ymd) + "\n"
             "- 거래소: KRX / 시간: 정규장\n"
             + sent_line(ymd) + "\n\n" + "\n".join(lines))
