@@ -1,17 +1,21 @@
-"""테마·대장주 + 거래대금 TOP 10 알림 (네이버 증권 비공식 API + KRX 유틸리티)"""
+"""예상 섹터 테마 리포트 (KRX Open API 기반 + Groq AI 요약)
+
+실행: python main.py KR US   (KR만 지원, US 인자는 무시)
+- top10.py가 이 파일의 KRX 유틸리티(fetch_krx 등)를 import 하므로 함수명을 바꾸지 마세요.
+- 테마 분류는 아래 THEMES(종목명 키워드/정확한 종목명)로 합니다. 종목이 엉뚱한 테마에 들어가면 THEMES만 고치세요.
+"""
 import datetime as dt
-import html
+import json
 import os
 import re
 import sys
 import time
+from functools import lru_cache
 
 import pandas as pd
 import requests
 
 KST = dt.timezone(dt.timedelta(hours=9))
-BASE = "https://stock.naver.com/api"
-HEADERS = {"User-Agent": "Mozilla/5.0", "Referer": "https://stock.naver.com/"}
 
 KRX_BASE = "https://data-dbg.krx.co.kr/svc/apis"
 KRX_ENDPOINTS = {
@@ -19,15 +23,92 @@ KRX_ENDPOINTS = {
     "코스닥": f"{KRX_BASE}/sto/ksq_bydd_trd",
     "ETF": f"{KRX_BASE}/etp/etf_bydd_trd",
 }
-ICONS = {"유가증권": "🏢", "코스닥": "🚀", "ETF": "📦"}
+COLS = ["market", "code", "name", "close", "rate", "volume", "value"]
 
-THEME_COUNT = 7              # 보낼 테마 수
-STOCK_COUNT = 3              # 테마별 대장주 수
-TOP10_COUNT = 10             # 거래대금 TOP 10 종목 수
-TARGET_SLOTS = {(9, 20), (18, 7)}  # 매일 09:20, 18:07 KST
+DATA_DIR = "docs/data"
+LINE = "━" * 14
+TELEGRAM_LIMIT = 3900
+MIN_STOCK_VALUE = 100        # 상승·하락률 TOP 최소 거래대금(억)
+SURGE_MIN_VALUE = 50         # 거래대금 급증 최소 금액(억)
+SURGE_MIN_PREV = 5           # 급증 계산용 전일 최소 거래대금(억)
+RATE_LIMIT = 30.5            # 가격제한폭 초과(신규상장 등) 제외
+
+# ─────────── 테마 분류 (순서 = 키워드 매칭 우선순위) ───────────
+# (테마명, [종목명에 포함되면 해당 테마인 키워드], [정확히 일치하는 종목명])
+THEMES = [
+    ("반도체",
+     ["반도체", "하이닉스", "삼성전자", "리노공업", "이오테크닉스", "원익IPS", "원익QnC", "피에스케이", "이수페타시스",
+      "DB하이텍", "솔브레인", "동진쎄미켐", "티씨케이", "한솔케미칼", "두산테스나", "네패스", "유진테크", "에프에스티",
+      "주성엔지니어링", "HPSP", "테크윙", "하나마이크론", "가온칩스", "제주반도체"],
+     ["ISC", "테스", "파크시스템스", "코미코", "심텍"]),
+    ("2차전지",
+     ["2차전지", "이차전지", "배터리", "에코프로", "엘앤에프", "삼성SDI", "LG에너지솔루션", "SK이노베이션", "포스코퓨처엠",
+      "SK아이이테크놀로지", "대주전자재료", "천보", "솔루스첨단소재", "코스모신소재", "엔켐", "더블유씨피", "피엔티",
+      "리튬", "양극재", "음극재", "롯데에너지머티리얼즈", "일진머티리얼즈"],
+     ["SKC"]),
+    ("AI·로봇",
+     ["로봇", "로보틱스", "AI", "인공지능", "에이아이", "뉴로메카"],
+     []),
+    ("방산·우주",
+     ["항공", "에어로", "한화시스템", "LIG넥스원", "현대로템", "풍산", "빅텍", "스페이스", "우주", "위성", "쎄트렉",
+      "인텔리안", "컨텍", "휴니드", "퍼스텍", "방산", "국방"],
+     []),
+    ("조선·해운",
+     ["조선", "해운", "HMM", "팬오션", "마린", "선박", "삼강엠앤티", "한국카본", "STX"],
+     ["삼성중공업", "HD현대중공업", "한화오션", "HD현대미포", "HD한국조선해양"]),
+    ("전력·원전",
+     ["전력", "전선", "일렉트릭", "ELECTRIC", "원전", "원자력", "변압기", "한전", "제룡", "산일", "일진전기"],
+     ["두산에너빌리티", "효성중공업", "LS", "LS에코에너지", "LS머트리얼즈"]),
+    ("자동차·부품",
+     ["자동차", "오토", "모비스", "만도", "현대위아", "에스엘", "성우하이텍", "화승", "서연이화", "명신산업", "한온시스템",
+      "한국타이어", "넥센타이어", "금호타이어", "기아", "현대차2우", "현대차3우", "대원강업", "상신브레이크", "동양피스톤"],
+     ["현대차", "현대차우", "KG모빌리티"]),
+    ("엔터·게임",
+     ["엔터", "게임", "하이브", "JYP", "에스엠", "와이지엔터", "스튜디오", "콘텐트리", "콘텐츠", "엔씨소프트", "크래프톤",
+      "넷마블", "펄어비스", "컴투스", "위메이드", "웹젠", "데브시스터즈", "네오위즈", "디어유"],
+     ["SM", "CJ ENM", "YG PLUS", "카카오게임즈"]),
+    ("플랫폼·SW",
+     ["플랫폼", "카카오", "NAVER", "네이버", "소프트웨어", "더존비즈온", "한글과컴퓨터", "웹케시", "알서포트", "다우기술"],
+     []),
+    ("바이오·제약",
+     ["바이오", "제약", "약품", "파마", "메디", "헬스", "의료", "진단", "셀트리온", "알테오젠", "유한양행", "종근당", "대웅",
+      "휴젤", "클래시스", "오스코텍", "펩트론", "씨젠", "휴온스", "에스티팜"],
+     []),
+    ("금융·증권",
+     ["금융", "증권", "은행", "보험", "생명", "손해", "캐피탈", "벤처투자", "자산운용", "미래에셋"],
+     ["신한지주", "KB금융", "삼성화재", "DB손해보험", "기업은행"]),
+    ("철강·소재",
+     ["철강", "제철", "스틸", "철관", "강관", "신소재", "메탈", "금속", "케미칼", "화학", "POSCO", "포스코", "고려아연", "세아"],
+     ["LG화학"]),
+    ("건설·인프라",
+     ["건설", "건축", "인프라", "시멘트", "레미콘", "산업개발", "이앤씨", "E&C", "삼성E&A", "삼성물산", "토목"],
+     []),
+    ("신재생·에너지",
+     ["태양광", "풍력", "수소", "신재생", "솔라", "연료전지", "에너지", "OCI", "한화솔루션", "씨에스윈드", "두산퓨얼셀"],
+     ["HD현대에너지솔루션"]),
+]
 
 
-# ─────────── KRX 공통 유틸리티 (top10.py 호환용) ───────────
+def norm(s):
+    return re.sub(r"[\s.\-]", "", str(s)).upper()
+
+
+_EXACT = {norm(n): t for t, _, names in THEMES for n in names}
+_KEYWORDS = [(t, [norm(k) for k in kws]) for t, kws, _ in THEMES]
+
+
+@lru_cache(maxsize=None)
+def classify(name):
+    n = norm(name)
+    if n in _EXACT:                       # 1순위: 정확한 종목명
+        return _EXACT[n]
+    for theme, kws in _KEYWORDS:          # 2순위: 키워드(THEMES 순서대로)
+        if any(k in n for k in kws):
+            return theme
+    return None
+
+
+# ─────────── KRX 공통 유틸리티 (top10.py 호환용 — 수정 금지) ───────────
 def fmt_eok(v):
     return f"{v / 10000:.1f}조" if abs(v) >= 10000 else f"{v:,.0f}억"
 
@@ -93,185 +174,149 @@ def sent_line(ymd):
     return line
 
 
-# ─────────── 네이버 증권 조회 ───────────
-def get_items(path, params):
-    for attempt in range(3):
-        try:
-            r = requests.get(BASE + path, params=params, headers=HEADERS, timeout=20)
-            r.raise_for_status()
-            data = r.json()
-            if isinstance(data, list):
-                return data
-            for key in ("items", "content", "stocks"):
-                if isinstance(data.get(key), list):
-                    return data[key]
-            print(f"[네이버] 목록 없음: {path} 키={list(data)}", file=sys.stderr)
-            return []
-        except Exception as e:
-            print(f"[네이버] {path} 실패({attempt + 1}/3): {e}", file=sys.stderr)
-            time.sleep(2)
-    return []
+# ─────────── 데이터 가공 ───────────
+def load_day(ymd):
+    out = {}
+    for m in ("유가증권", "코스닥", "ETF"):
+        df = fetch_krx(m, ymd) if ymd else pd.DataFrame()
+        if df.empty:
+            df = pd.DataFrame(columns=COLS)
+        for c in ("rate", "volume", "value"):
+            df[c] = pd.to_numeric(df[c], errors="coerce")
+        out[m] = df.dropna(subset=["rate", "value"])
+        out[m] = out[m][out[m]["volume"] > 0]
+    return out
 
 
-def pick(d, *keys):
-    """응답 필드 이름이 다를 수 있어 후보를 차례로 찾는다(대소문자 무시, krx 하위 포함)"""
-    flat = {}
-    for src in (d, d.get("price"), d.get("krx")):
-        if isinstance(src, dict):
-            for k, v in src.items():
-                flat.setdefault(k.lower(), v)
-    for k in keys:
-        v = flat.get(k.lower())
-        if v not in (None, "") and not isinstance(v, (dict, list)):
-            return v
-    return None
+def stocks_of(day):
+    return pd.concat([day["유가증권"], day["코스닥"]], ignore_index=True)
 
 
-def num(v):
+def theme_table(df):
+    """테마별 거래대금 합계, 거래대금 가중 등락률, 종목 수, 종목 목록(거래대금순)"""
+    if df.empty:
+        return {}
+    d = df.assign(theme=df["name"].map(classify)).dropna(subset=["theme"])
+    out = {}
+    for theme, g in d.groupby("theme"):
+        v = float(g["value"].sum())
+        if v <= 0:
+            continue
+        g = g.sort_values("value", ascending=False)
+        out[theme] = {"name": theme, "value": v, "n": len(g),
+                      "rate": float((g["rate"] * g["value"]).sum() / v),
+                      "stocks": [(r.name, float(r.value), float(r.rate)) for r in g.itertuples()]}
+    return out
+
+
+def ranks(tbl):
+    return {n: i for i, n in enumerate(sorted(tbl, key=lambda k: -tbl[k]["value"]), 1)}
+
+
+def market_line(df, market):
+    d = df[df["market"] == market]
+    if d.empty:
+        return None
+    icon = "🏢" if market == "유가증권" else "🚀"
+    up, dn = int((d["rate"] > 0).sum()), int((d["rate"] < 0).sum())
+    return (f"{icon} {market}  거래대금 {fmt_eok(d['value'].sum())} · "
+            f"🔺{up} 🔻{dn} ➖{len(d) - up - dn} · 평균 {d['rate'].mean():+.2f}%")
+
+
+# ─────────── 문구 도우미 ───────────
+NUMS = ["1️⃣", "2️⃣", "3️⃣", "4️⃣", "5️⃣", "6️⃣", "7️⃣", "8️⃣", "9️⃣", "🔟"]
+
+
+def num(i):
+    return NUMS[i - 1] if i <= 10 else f"{i}."
+
+
+def sgn(v):
+    return f"{'+' if v >= 0 else '-'}{fmt_eok(abs(v))}"
+
+
+def block(title, lines):
+    return "\n".join([title, LINE] + (lines or ["▫️ 데이터 없음"]))
+
+
+def bullets(lines):
+    return [f"▫️ {x}" for x in lines]
+
+
+def leaders(stocks, n):
+    return " · ".join(f"{nm} {fmt_eok(v)}({r:+.1f}%)" for nm, v, r in stocks[:n])
+
+
+def arrow(rank, prank):
+    d = prank - rank
+    return f"🔺{d}" if d > 0 else (f"🔻{-d}" if d < 0 else "➖")
+
+
+# ─────────── AI 요약 (Groq) ───────────
+def parse_json(text):
+    m = re.search(r"\{.*\}", text or "", re.S)
     try:
-        return float(re.sub(r"[^0-9.\-]", "", str(v)))
+        return json.loads(m.group(0)) if m else None
     except ValueError:
         return None
 
 
-def change_rate(d):
-    return num(pick(d, "changeRate", "prevChangeRate", "fluctuationsRatio", "fluctuationRate"))
-
-
-def _log(x):
-    from math import log10
-    return log10(max(x, 1e-9))
-
-
-def value_eok(d):
-    """거래대금(억원). 단위(원/천원/백만원/억원)는 현재가×거래량과 비교해 판별"""
-    raw = num(pick(d, "tradingValue", "accumulatedTradingValue", "accAmount",
-                   "accumulatedTradingAmount", "tradeAmount"))
-    if raw is None:
+def call_groq(facts):
+    key = os.environ.get("GROQ_API_KEY")
+    if not key:
         return None
-    price = num(pick(d, "nowPrice", "currentPrice", "closePrice", "tradePrice"))
-    volume = num(pick(d, "tradingVolume", "accumulatedTradingVolume", "accQuant", "tradeVolume"))
-    scale = 1.0
-    if raw and price and volume:
-        ratio = price * volume / raw
-        scale = min((1.0, 1e3, 1e6, 1e8), key=lambda s: abs(_log(ratio) - _log(s)))
-    return raw * scale / 1e8
-
-
-def parse_stock(d):
-    code = str(pick(d, "itemCode", "stockCode", "code") or "")
-    name = pick(d, "itemName", "stockName", "name")
-    rate = change_rate(d)
-    if not code or not name or rate is None:
-        return None
-    return {
-        "code": code[-6:],
-        "name": str(name),
-        "rate": rate,
-        "value": value_eok(d),
-    }
-
-
-def fetch_themes():
-    ranking = get_items(
-        "/stockSecurity/rankings/v2/domestic/themes",
-        {"sortType": "changeRate", "size": 30, "period": "daily"},
-    )
-    result = []
-    for t in ranking:
-        no = pick(t, "no", "code", "themeCode", "themeNo")
-        name = pick(t, "name", "themeName", "title")
-        if no is None or name is None:
-            print(f"[네이버] 테마 필드 확인 필요: {t}", file=sys.stderr)
-            continue
-        rows = get_items(
-            f"/domestic/market/theme/{no}/stocklist",
-            {"sortType": "changeRate", "sortDirection": "desc", "size": 100},
-        )
-        stocks = [s for s in map(parse_stock, rows) if s]
-        if rows and not stocks:
-            print(f"[네이버] 종목 필드 확인 필요: {rows[0]}", file=sys.stderr)
-        stocks = [s for s in stocks if s["value"] != 0]
-        if len(stocks) < STOCK_COUNT:
-            continue
-        rate = change_rate(t)
-        if rate is None:
-            rate = sum(s["rate"] for s in stocks) / len(stocks)
-        stocks.sort(key=lambda s: s["rate"], reverse=True)
-        result.append({"name": str(name), "rate": rate, "stocks": stocks[:STOCK_COUNT]})
-        if len(result) == THEME_COUNT:
-            break
-        time.sleep(0.3)
-    return result
-
-
-def fetch_top10():
-    """국내 거래대금 상위 TOP 10 조회"""
-    candidates = []
-    for path, params in (
-        ("/stockSecurity/rankings/v2/domestic/tradingValue", {"size": 30}),
-        ("/domestic/market/topTradingValue", {"size": 30}),
-    ):
-        rows = get_items(path, params)
-        parsed = [s for s in map(parse_stock, rows) if s and s["value"] is not None]
-        if parsed:
-            candidates = parsed
-            break
-
-    if not candidates:
-        ranking = get_items(
-            "/stockSecurity/rankings/v2/domestic/themes",
-            {"sortType": "changeRate", "size": 15, "period": "daily"},
-        )
-        seen = {}
-        for t in ranking:
-            no = pick(t, "no", "code", "themeCode", "themeNo")
-            if no is None:
+    models = [os.environ.get("GROQ_MODEL"), "openai/gpt-oss-120b", "openai/gpt-oss-20b"]
+    system = ("너는 한국 주식시장 리포트 작성자다. 제공된 데이터의 수치와 이름만 사용하고 없는 수치·종목·뉴스는 만들지 마라. "
+              "매수·매도 권유 표현은 쓰지 말고 관찰과 가능성 위주로 쓴다. 한 줄은 70자 이내. "
+              "반드시 JSON 객체 하나만 출력한다(설명·코드블록 금지). 키: "
+              "summary(6개 문자열 배열), expected(다음 거래일 예상 테마 3~4개), rotation(순환 섹터 예상 3개), wrap(정리 요약 3개).")
+    for model in dict.fromkeys(m for m in models if m):
+        try:
+            r = requests.post("https://api.groq.com/openai/v1/chat/completions",
+                              headers={"Authorization": f"Bearer {key}"},
+                              json={"model": model, "temperature": 0.3, "max_tokens": 4000,
+                                    "messages": [{"role": "system", "content": system},
+                                                 {"role": "user", "content": facts}]},
+                              timeout=90)
+            if r.status_code in (400, 404):
+                print(f"[Groq] {model} 사용 불가: {r.text[:200]}", file=sys.stderr)
                 continue
-            rows = get_items(
-                f"/domestic/market/theme/{no}/stocklist",
-                {"sortType": "tradingValue", "sortDirection": "desc", "size": 30},
-            )
-            for s in map(parse_stock, rows):
-                if s and s["value"] is not None:
-                    prev = seen.get(s["code"])
-                    if prev is None or s["value"] > prev["value"]:
-                        seen[s["code"]] = s
-            time.sleep(0.2)
-        candidates = list(seen.values())
-
-    candidates.sort(key=lambda s: s["value"], reverse=True)
-    return candidates[:TOP10_COUNT]
+            r.raise_for_status()
+            data = parse_json(r.json()["choices"][0]["message"].get("content"))
+            if data:
+                return data
+            print(f"[Groq] {model} JSON 파싱 실패", file=sys.stderr)
+        except Exception as e:
+            print(f"[Groq] {model} 실패: {e}", file=sys.stderr)
+            time.sleep(2)
+    return None
 
 
-# ─────────── 메시지 조립 및 발송 ───────────
-def build_message(themes, top10, now):
-    slot_label = "오전 정규장" if now.hour < 12 else "장 마감 후"
-    lines = [
-        f"📊 <b>테마·대장주 &amp; 거래대금 TOP 10</b> ({slot_label})",
-        f"{now:%Y-%m-%d %H:%M} KST 기준 · 누적 거래대금",
-    ]
+def ai_lines(data, key, min_n, max_n):
+    items = data.get(key) if data else None
+    items = [str(x).strip() for x in items if str(x).strip()] if isinstance(items, list) else []
+    return items[:max_n] if len(items) >= min_n else None
 
-    if top10:
-        lines.append(f"\n💰 <b>거래대금 상위 TOP {len(top10)}</b>")
-        for idx, s in enumerate(top10, 1):
-            url = f"https://stock.naver.com/domestic/stock/{s['code']}"
-            val_str = f"{s['value']:,.1f}억 원"
-            lines.append(
-                f"{idx}. <a href=\"{url}/price\">{html.escape(s['name'])}</a> | "
-                f"{s['rate']:+.2f}% | {val_str}"
-            )
 
-    for i, t in enumerate(themes, 1):
-        lines.append(f"\n<b>{i}. {html.escape(t['name'])} | {t['rate']:+.2f}%</b>")
-        for s in t["stocks"]:
-            url = f"https://stock.naver.com/domestic/stock/{s['code']}"
-            value = "-" if s["value"] is None else f"{s['value']:,.1f}억 원"
-            lines.append(
-                f"- <a href=\"{url}/price\">{html.escape(s['name'])}</a> | "
-                f"{s['rate']:+.2f}% | {value} | <a href=\"{url}/news\">뉴스</a>"
-            )
-    return "\n".join(lines)
+# ─────────── 발송 ───────────
+def pack(sections, limit=TELEGRAM_LIMIT - 30):
+    msgs, cur = [], ""
+    for sec in (s.strip("\n") for s in sections if s and s.strip()):
+        if len(sec) > limit:
+            if cur:
+                msgs.append(cur)
+            cur = ""
+            for ln in sec.split("\n"):
+                if cur and len(cur) + len(ln) + 1 > limit:
+                    msgs.append(cur)
+                    cur = ""
+                cur = f"{cur}\n{ln}" if cur else ln
+        elif cur and len(cur) + len(sec) + 2 > limit:
+            msgs.append(cur)
+            cur = sec
+        else:
+            cur = f"{cur}\n\n{sec}" if cur else sec
+    return msgs + ([cur] if cur else [])
 
 
 def send(text):
@@ -280,58 +325,157 @@ def send(text):
     if not token or not chat_id:
         print(text)
         return
-
-    limit = 3900
-    chunks = []
-    cur = ""
-    for ln in text.split("\n"):
-        if len(cur) + len(ln) + 1 > limit:
-            chunks.append(cur)
-            cur = ""
-        cur += ln + "\n"
-    if cur:
-        chunks.append(cur)
-
-    for part in chunks:
-        r = requests.post(
-            f"https://api.telegram.org/bot{token}/sendMessage",
-            json={
-                "chat_id": chat_id,
-                "text": part,
-                "parse_mode": "HTML",
-                "disable_web_page_preview": True,
-            },
-            timeout=20,
-        )
-        if not r.ok:
-            print("텔레그램 실패:", r.text, file=sys.stderr)
-            sys.exit(1)
-        time.sleep(0.5)
+    r = requests.post(f"https://api.telegram.org/bot{token}/sendMessage",
+                      json={"chat_id": chat_id, "text": text, "disable_web_page_preview": True},
+                      timeout=20)
+    if not r.ok:
+        print("텔레그램 실패:", r.text, file=sys.stderr)
+        sys.exit(1)
+    time.sleep(0.5)
 
 
-def should_run_now(now):
-    if os.environ.get("FORCE_SEND") == "1":
-        return True
-    if os.environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch":
-        return True
-    cur_mins = now.hour * 60 + now.minute
-    return any(abs(cur_mins - (h * 60 + m)) <= 3 for h, m in TARGET_SLOTS)
+def save_report(ymd, payload):
+    os.makedirs(DATA_DIR, exist_ok=True)
+    for name in ("latest.json", f"report-{ymd}.json"):
+        with open(f"{DATA_DIR}/{name}", "w", encoding="utf-8") as f:
+            json.dump(payload, f, ensure_ascii=False, indent=1, default=str)
 
 
-def main():
-    now = dt.datetime.now(KST)
-    if not should_run_now(now):
-        print(f"현재 시각 {now:%H:%M} KST는 지정 발송 시각(09:20, 18:07)이 아니므로 건너뜁니다.")
+# ─────────── 메인 ───────────
+def main(argv):
+    args = {a.upper() for a in argv}
+    if args and "KR" not in args:
+        print("KR 인자가 없어 실행하지 않습니다. (US는 지원하지 않습니다)")
         return
+    if "US" in args:
+        print("[안내] US는 지원하지 않아 KR만 실행합니다.", file=sys.stderr)
 
-    themes = fetch_themes()
-    top10 = fetch_top10()
-    if not themes and not top10:
-        send("⚠️ 테마 및 TOP 10 데이터를 불러오지 못했습니다. Actions 로그의 [네이버] 줄을 확인하세요.")
+    days = find_trading_days(2)
+    if not days:
+        send("⚠️ KRX 데이터를 불러오지 못했습니다. KRX_API_KEY를 확인하세요.")
+        sys.exit(1)
+    ymd, pymd = days[0], (days[1] if len(days) > 1 else None)
+    today, prev = load_day(ymd), load_day(pymd)
+    if today["유가증권"].empty or today["코스닥"].empty:
+        send("⚠️ 유가증권/코스닥 중 일부 데이터를 불러오지 못했습니다.")
         sys.exit(1)
 
-    send(build_message(themes, top10, now))
+    raw, praw = stocks_of(today), stocks_of(prev)
+    tt, pt = theme_table(raw), theme_table(praw)
+    tr, pr = ranks(tt), ranks(pt)
+    by_value = sorted(tt.values(), key=lambda t: -t["value"])
+    mlines = [l for l in (market_line(raw, "유가증권"), market_line(raw, "코스닥")) if l]
+
+    # 거래대금 유입·이탈 (전일 대비)
+    diffs = [(tt[n], tt[n]["value"] - pt[n]["value"], pt[n]["value"]) for n in tt if n in pt]
+    inflow = sorted((x for x in diffs if x[1] > 0), key=lambda x: -x[1])[:6]
+    outflow = sorted((x for x in diffs if x[1] < 0), key=lambda x: x[1])[:6]
+
+    # ── 1. AI 요약 / 대체 문구 ──
+    facts = "\n".join(
+        [f"기준일 {ymd}"] + mlines +
+        ["테마(거래대금/가중등락률/종목수): " + "; ".join(
+            f"{t['name']} {fmt_eok(t['value'])} {t['rate']:+.2f}% {t['n']}종목" for t in by_value[:10])] +
+        ["유입: " + ", ".join(f"{t['name']} {sgn(d)}" for t, d, _ in inflow)] +
+        ["이탈: " + ", ".join(f"{t['name']} {sgn(d)}" for t, d, _ in outflow)])
+    ai = call_groq(facts)
+    summary = ai_lines(ai, "summary", 3, 6)
+    if not summary:
+        summary = ["AI 요약 연결 지연 또는 모델 오류 → 데이터 기반 대체 문구입니다"] + mlines
+    header = title_with_basis("📊 예상 섹터 테마 리포트", ymd) + "\n" + sent_line(ymd)
+
+    # ── 3. 테마 순위 ──
+    rank_lines = []
+    for i, t in enumerate(by_value[:12], 1):
+        change = (f"{pr[t['name']]}위→{i}위 {arrow(i, pr[t['name']])}" if t["name"] in pr else f"신규→{i}위 🆕")
+        rank_lines.append(f"{num(i)} {t['name']}  {fmt_eok(t['value'])} · {t['rate']:+.2f}% · {t['n']}종목 · {change}")
+
+    # ── 4. 테마별 거래대금 종목정리 ──
+    detail = []
+    for i, t in enumerate(by_value[:10], 1):
+        detail.append(f"{num(i)} {t['name']}  {fmt_eok(t['value'])} · {t['rate']:+.2f}%\n   └ {leaders(t['stocks'], 5)}")
+
+    # ── 5·6. 시장별 테마·섹터 정리 ──
+    def market_block(market, icon, limit):
+        tbl = theme_table(raw[raw["market"] == market])
+        rows = sorted(tbl.values(), key=lambda t: -t["value"])[:limit]
+        lines = [f"{num(i)} {t['name']}: 거래대금 {fmt_eok(t['value'])}, 평균 {t['rate']:+.2f}%, 대장 {leaders(t['stocks'], 3)}"
+                 for i, t in enumerate(rows, 1)]
+        return block(f"{icon} {market} 테마·섹터 정리 ({limit})", lines)
+
+    # ── 거래대금 유입·이탈 ──
+    def flow_lines(items):
+        return [f"{num(i)} {t['name']}  {sgn(d)} ({fmt_eok(pv)} → {fmt_eok(t['value'])})"
+                for i, (t, d, pv) in enumerate(items, 1)] or ["▫️ 해당 없음"]
+
+    # ── 시장별 종목 TOP ──
+    def top_value(df, limit=10):
+        d = df.sort_values("value", ascending=False).head(limit)
+        return [f"{num(i)} {r.name}  {fmt_eok(r.value)} · {r.rate:+.2f}%" for i, r in enumerate(d.itertuples(), 1)]
+
+    liquid = raw[(raw["value"] >= MIN_STOCK_VALUE) & (raw["rate"].abs() <= RATE_LIMIT)]
+
+    def rate_lines(d):
+        return [f"{num(i)} {r.name}  {r.rate:+.2f}% · {fmt_eok(r.value)} ({r.market})" for i, r in enumerate(d.itertuples(), 1)]
+
+    surge = []
+    if not praw.empty:
+        pv = praw.drop_duplicates("code").set_index("code")["value"]
+        s = raw.assign(prev=raw["code"].map(pv))
+        s = s[(s["value"] >= SURGE_MIN_VALUE) & (s["prev"] >= SURGE_MIN_PREV)]
+        s = s.assign(ratio=s["value"] / s["prev"]).sort_values("ratio", ascending=False).head(10)
+        surge = [f"{num(i)} {r.name}  x{r.ratio:.1f}배 ({fmt_eok(r.prev)} → {fmt_eok(r.value)}) · {r.rate:+.2f}%"
+                 for i, r in enumerate(s.itertuples(), 1)]
+
+    # ── 전일 테마 리뷰 ──
+    review = []
+    for i, n in enumerate(sorted(pt, key=lambda k: -pt[k]["value"])[:3], 1):
+        t = tt.get(n)
+        now = (f"오늘 {tr[n]}위({fmt_eok(t['value'])}, 평균 {t['rate']:+.2f}%)" if t else "오늘 데이터 없음")
+        review.append(f"{num(i)} {n}: 어제 {pr[n]}위({fmt_eok(pt[n]['value'])}) → {now}")
+
+    # ── 예상 테마 / 순환 섹터 / 정리 요약 ──
+    fb_expected = []
+    if inflow:
+        fb_expected = [", ".join(t["name"] for t, _, _ in inflow[:3])] + [
+            f"{t['name']}: 거래대금 {sgn(d)} 유입 ({fmt_eok(pv)} → {fmt_eok(t['value'])})" for t, d, pv in inflow[:3]]
+    fb_rotation = [f"{o['name']} → {i['name']}: {o['name']} 거래대금 {fmt_eok(abs(od))} 감소, {i['name']} {fmt_eok(idl)} 증가"
+                   for (o, od, _), (i, idl, _) in zip(outflow, inflow)][:3]
+    fb_wrap = ([f"거래대금 1위 테마는 {by_value[0]['name']}({fmt_eok(by_value[0]['value'])})입니다."] if by_value else []) + mlines
+    expected = ai_lines(ai, "expected", 3, 4) or fb_expected
+    rotation = ai_lines(ai, "rotation", 3, 3) or fb_rotation
+    wrap = ai_lines(ai, "wrap", 3, 3) or fb_wrap
+
+    sections = [
+        header + "\n\n" + block("📝 AI 섹터·테마 요약", bullets(summary)),
+        block("🌐 시장 한눈에", bullets(mlines)),
+        block("🔥 테마 순위 (거래대금순·전일 대비)", rank_lines),
+        block("💰 테마별 거래대금 종목정리 TOP10", detail),
+        market_block("유가증권", "🏢", 10),
+        market_block("코스닥", "🚀", 5),
+        block("📈 거래대금 유입 (순환 ↑)", flow_lines(inflow)),
+        block("📉 거래대금 이탈 (순환 ↓)", flow_lines(outflow)),
+        block("🏢 유가증권 거래대금 TOP", top_value(raw[raw["market"] == "유가증권"])),
+        block("🚀 코스닥 거래대금 TOP", top_value(raw[raw["market"] == "코스닥"])),
+        block("📦 ETF 거래대금 TOP", top_value(today["ETF"]) if not today["ETF"].empty else bullets(["데이터 없음"])),
+        block("⚡ 상승률 TOP (거래대금 100억↑)", rate_lines(liquid.sort_values("rate", ascending=False).head(10))),
+        block("🧊 하락률 TOP (거래대금 100억↑)", rate_lines(liquid.sort_values("rate").head(10))),
+        block("💥 거래대금 급증 (전일 대비 배수)", surge),
+        block("🔍 전일 테마 리뷰 (3)", review),
+        block("🎯 다음 거래일 예상 테마", bullets(expected)),
+        block("🔄 순환 섹터 예상", bullets(rotation)),
+        block("✅ 정리 요약", bullets(wrap)),
+    ]
+    messages = pack(sections)
+    for i, m in enumerate(messages, 1):
+        send(f"📨 ({i}/{len(messages)})\n\n{m}" if len(messages) > 1 else m)
+
+    save_report(ymd, {"basis": ymd, "prev_basis": pymd, "markets": mlines,
+                      "themes": [{k: v for k, v in t.items() if k != "stocks"} for t in by_value],
+                      "inflow": [(t["name"], d) for t, d, _ in inflow],
+                      "outflow": [(t["name"], d) for t, d, _ in outflow],
+                      "summary": summary, "expected": expected, "rotation": rotation, "wrap": wrap})
 
 
 if __name__ == "__main__":
-    main()
+    main(sys.argv[1:])
