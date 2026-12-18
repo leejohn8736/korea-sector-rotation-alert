@@ -35,9 +35,10 @@ CATEGORIES = [("sector", "industries", "upjong"),   # 섹터(업종)
 REQUEST_GAP = 0.15              # 요청 간격(초)
 TELEGRAM_LIMIT = 3800           # 메시지 1건 최대 길이 (텔레그램 한도 4096)
 
-THEME_COUNT = 7                 # 보낼 테마 수
+THEME_COUNT = 10                # 보낼 테마 수
 STOCK_COUNT = 3                 # 테마별 대장주 수
 TOP10_COUNT = 10                # 거래대금 TOP 종목 수
+THEME_TITLE = "실시간 테마 대장주"  # 테마 목록 위에 붙는 제목
 
 
 # ─────────── 공통 ───────────
@@ -275,7 +276,7 @@ def parse_stock(d):
 
 def fetch_themes():
     ranking = get_items("/stockSecurity/rankings/v2/domestic/themes",
-                        {"sortType": "changeRate", "size": 30, "period": "daily"})
+                        {"sortType": "changeRate", "size": 50, "period": "daily"})
     result = []
     for t in ranking:
         no = pick_any(t, "no", "code", "themeCode", "themeNo")
@@ -356,6 +357,8 @@ def build_naver_messages(themes, top10, now):
             value = "-" if s["value"] is None else f"{s['value']:,.1f}억 원"
             lines.append(f"- {link(CHART_URL, code, s['name'])} | {s['rate']:+.2f}% | {value} | "
                          f"{link(NEWS_URL, code, '뉴스')}")
+        if i == 1:  # 첫 테마 위에 제목을 붙입니다 (메시지가 나뉘어도 제목만 따로 남지 않게)
+            lines.insert(0, f"🔥 <b>{THEME_TITLE}</b>")
         blocks.append("\n".join(lines))
     return split_messages(header, blocks)
 
