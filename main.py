@@ -334,6 +334,18 @@ def send(text):
     time.sleep(0.5)
 
 
+def send_all(header, sections):
+    """모든 발송 메시지 맨 위에 header(제목·기준일·발송시간)를 붙여 보낸다.
+    header 길이만큼 본문 한도를 줄여서 텔레그램 글자 제한을 넘지 않게 한다."""
+    limit = TELEGRAM_LIMIT - 30 - len(header) - 30
+    messages = pack(sections, limit=limit)
+    n = len(messages)
+    for i, m in enumerate(messages, 1):
+        head = f"{header}\n📨 ({i}/{n})" if n > 1 else header
+        send(f"{head}\n\n{m}")
+    return messages
+
+
 def save_report(ymd, payload):
     os.makedirs(DATA_DIR, exist_ok=True)
     for name in ("latest.json", f"report-{ymd}.json"):
@@ -382,6 +394,8 @@ def main(argv):
     summary = ai_lines(ai, "summary", 3, 6)
     if not summary:
         summary = ["AI 요약 연결 지연 또는 모델 오류 → 데이터 기반 대체 문구입니다"] + mlines
+
+    # 모든 발송 메시지(1/N, 2/N, ...) 맨 위에 공통으로 붙는 제목·기준일·발송시간
     header = title_with_basis("📊 예상 섹터 테마 리포트", ymd) + "\n" + sent_line(ymd)
 
     # ── 3. 테마 순위 ──
@@ -446,8 +460,9 @@ def main(argv):
     rotation = ai_lines(ai, "rotation", 3, 3) or fb_rotation
     wrap = ai_lines(ai, "wrap", 3, 3) or fb_wrap
 
+    # header는 send_all()이 모든 메시지 맨 위에 붙이므로 여기서는 넣지 않는다
     sections = [
-        header + "\n\n" + block("📝 AI 섹터·테마 요약", bullets(summary)),
+        block("📝 AI 섹터·테마 요약", bullets(summary)),
         block("🌐 시장 한눈에", bullets(mlines)),
         block("🔥 테마 순위 (거래대금순·전일 대비)", rank_lines),
         block("💰 테마별 거래대금 종목정리 TOP10", detail),
@@ -466,9 +481,7 @@ def main(argv):
         block("🔄 순환 섹터 예상", bullets(rotation)),
         block("✅ 정리 요약", bullets(wrap)),
     ]
-    messages = pack(sections)
-    for i, m in enumerate(messages, 1):
-        send(f"📨 ({i}/{len(messages)})\n\n{m}" if len(messages) > 1 else m)
+    send_all(header, sections)
 
     save_report(ymd, {"basis": ymd, "prev_basis": pymd, "markets": mlines,
                       "themes": [{k: v for k, v in t.items() if k != "stocks"} for t in by_value],
